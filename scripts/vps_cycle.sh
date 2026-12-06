@@ -10,7 +10,8 @@
 #   3. Backup local DB to S3 (preserve any cookies approved via Discord
 #      since the last cycle), then restore the canonical DB from S3
 #   4. Ingest all active sources from Datasette
-#   5. Backup + build + deploy
+#   5. Backup + export the public dataset (latest/sg-law-cookies.db —
+#      what data.zeeker.sg serves) + build + deploy
 #
 # Requires in .env (same directory as the repo root):
 #   S3_BUCKET, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, S3_ENDPOINT_URL
@@ -26,6 +27,52 @@
 # Cloudflare Pages deploy needs `npx wrangler login` done once on the host.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# ── Governance guard ────────────────────────────────────────────────
+# This script deploys to production (S3 canonical DB + Cloudflare Pages)
+# and is invoked by cron in the production checkout. Refuse to run from
+# any branch other than the production branch, or with uncommitted
+# tracked changes in the working tree, so work-in-progress on a feature
+# branch can never reach production by accident.
+PROD_BRANCH="${COOKIES_PROD_BRANCH:-main}"
+
+current_branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+if [[ -z "$current_branch" ]]; then
+    current_branch="<not a git checkout>"
+elif [[ "$current_branch" == "HEAD" ]]; then
+    current_branch="<detached HEAD>"
+fi
+if [[ "$current_branch" != "$PROD_BRANCH" ]]; then
+    echo "FATAL: refusing to deploy from branch ${current_branch}." >&2
+    echo "       vps_cycle.sh must run on the production branch (${PROD_BRANCH})." >&2
+    echo "       Checkout ${PROD_BRANCH}, or override once with COOKIES_PROD_BRANCH=<branch>." >&2
+    exit 1
+fi
+
+if ! git diff --quiet || ! git diff --cached --quiet; then
+    echo "FATAL: refusing to deploy with uncommitted tracked changes." >&2
+    echo "       Commit or stash them first — production deploys must come from a clean tree." >&2
+    exit 1
+fi
+
+# In-sync check: deploys must come from commits CI has actually tested on
+# GitHub. A stale, diverged, or unpushed local branch would silently deploy
+# unreviewed code. Escalate via COOKIES_SKIP_ORIGIN_CHECK=1 for a single run
+# only when GitHub is unreachable and the operator accepts the risk.
+if [[ "${COOKIES_SKIP_ORIGIN_CHECK:-0}" != "1" ]]; then
+    if ! git fetch origin "$PROD_BRANCH" --quiet 2>/dev/null; then
+        echo "FATAL: cannot reach origin — cannot verify the tree is in sync with ${PROD_BRANCH}." >&2
+        echo "       Fix connectivity, or override once with COOKIES_SKIP_ORIGIN_CHECK=1." >&2
+        exit 1
+    fi
+    origin_head="$(git rev-parse "origin/${PROD_BRANCH}" 2>/dev/null || true)"
+    local_head="$(git rev-parse HEAD 2>/dev/null || true)"
+    if [[ -n "$origin_head" && "$origin_head" != "$local_head" ]]; then
+        echo "FATAL: local ${PROD_BRANCH} (${local_head:0:12}) is not in sync with origin (${origin_head:0:12})." >&2
+        echo "       Run: git pull --ff-only   (deploys must come from CI-tested commits)." >&2
+        exit 1
+    fi
+fi
 
 set -a; . ./.env; set +a
 
@@ -133,12 +180,13 @@ uv run cookies restore
 # Re-apply preserved discord_msg_id mappings after restore.
 if [[ -n "$DISCORD_MSG_MAP" && -f "$DISCORD_MSG_MAP" ]]; then
     uv run python - "$DISCORD_MSG_MAP" <<'PYMSG'
-import json, sqlite3, sys, os
+import json, sys, os
+from sg_law_cookies import db
 map_file = sys.argv[1]
 db_path = os.environ.get("COOKIES_DB_PATH", "./cookies.db")
 with open(map_file) as f:
     rows = json.load(f)
-conn = sqlite3.connect(db_path)
+conn = db.init_db(db_path)
 applied = 0
 for row in rows:
     cur = conn.execute(
@@ -173,6 +221,9 @@ done
 
 echo "==> backup updated DB to S3"
 uv run cookies backup
+
+echo "==> export public dataset to S3 (publishes to data.zeeker.sg)"
+uv run cookies export-public --upload
 
 echo "==> build + deploy site"
 uv run cookies build --out dist

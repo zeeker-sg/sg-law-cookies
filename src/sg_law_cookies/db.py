@@ -5,6 +5,9 @@ import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from sg_law_cookies import foundation
+from sg_law_cookies.foundation import transaction as write_transaction
+
 from sg_law_cookies.models import (
     CaseCitation,
     Cookie,
@@ -15,6 +18,36 @@ from sg_law_cookies.models import (
     Source,
     SourceRegistryEntry,
 )
+
+# ── approval provenance: how each live cookie was admitted ───────────
+#
+# Fixed vocabulary, one value per path into the live `cookies` table:
+#   discord_approval — a person clicked Approve on the review embed
+#                      (scripts/cookies-approval-server.py); approved_by
+#                      holds that reviewer's Discord user ID, approved_at
+#                      the time of the approval.
+#   sweep_72h        — the 72-hour pending age sweep (auto_approve_pending).
+#   news_auto        — immediate validated admission of newly generated
+#                      news in the pipeline (COOKIES_AUTO_APPROVE_NEWS).
+#   news_backlog     — the reviewed `cookies approve-news --apply` batch.
+#   unknown          — not recorded: rows that predate these columns (their
+#                      history is never inferred or backfilled), and any
+#                      write that does not declare a path.
+# No path has a reviewer identity to store except discord_approval; the
+# others leave approved_by NULL rather than inventing one.
+APPROVAL_METHOD_DISCORD = "discord_approval"
+APPROVAL_METHOD_SWEEP = "sweep_72h"
+APPROVAL_METHOD_NEWS_AUTO = "news_auto"
+APPROVAL_METHOD_NEWS_BACKLOG = "news_backlog"
+APPROVAL_METHOD_UNKNOWN = "unknown"
+APPROVAL_METHODS = (
+    APPROVAL_METHOD_DISCORD,
+    APPROVAL_METHOD_SWEEP,
+    APPROVAL_METHOD_NEWS_AUTO,
+    APPROVAL_METHOD_NEWS_BACKLOG,
+    APPROVAL_METHOD_UNKNOWN,
+)
+_APPROVAL_METHODS_SQL = "(" + ",".join(f"'{m}'" for m in APPROVAL_METHODS) + ")"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -156,22 +189,54 @@ CREATE TABLE IF NOT EXISTS rejected_cookies (
 """
 
 
-def init_db(path: str | Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(path))
+def init_db(path: str | Path, *, migrate: bool = False) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path), factory=foundation.Connection, timeout=30)
     conn.row_factory = sqlite3.Row
+    version = foundation.schema_version(conn)
+    existing = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('cookies','sources')").fetchone()
+    if version not in (0, foundation.SCHEMA_VERSION) or (existing and not version and not migrate):
+        conn.close()
+        raise foundation.SchemaError("explicit structural migration required; refusing an unsupported schema")
+    conn._migrating = True
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(_SCHEMA)
     # ── Lightweight migrations for pre-existing DBs ────────────────────
     # CREATE TABLE IF NOT EXISTS won't add columns to an existing table.
-    # Add admitted_at if missing, and backfill from created_at.
+    # Older shapes may lack admitted_at. Keep unknown history unknown.
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(cookies)")}
     if "admitted_at" not in cols:
         conn.execute("ALTER TABLE cookies ADD COLUMN admitted_at TEXT")
-        conn.execute("UPDATE cookies SET admitted_at = created_at WHERE admitted_at IS NULL")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cookies_admitted_at ON cookies (admitted_at)")
     conn.commit()
+    conn._migrating = False
+    foundation.migrate(conn)
+    _ensure_approval_columns(conn)
+    foundation.validate_contract(conn)
     return conn
+
+
+def _ensure_approval_columns(conn: sqlite3.Connection) -> None:
+    """Add the approval-provenance columns to an existing `cookies` table.
+
+    Runs after foundation.migrate so the writer triggers installed by the
+    structural migration keep the column list production already has:
+    write_events JSON stays stable across environments while the structural
+    payloads (which read SELECT *) capture the new columns.  Additive and
+    idempotent; existing rows keep unknown history unknown — the DEFAULT
+    fills them, nothing is inferred or backfilled.
+    """
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(cookies)")}
+    if "approval_method" not in cols:
+        conn.execute(
+            "ALTER TABLE cookies ADD COLUMN approval_method TEXT NOT NULL "
+            f"DEFAULT 'unknown' CHECK (approval_method IN {_APPROVAL_METHODS_SQL})"
+        )
+    if "approved_by" not in cols:
+        conn.execute("ALTER TABLE cookies ADD COLUMN approved_by TEXT")
+    if "approved_at" not in cols:
+        conn.execute("ALTER TABLE cookies ADD COLUMN approved_at TEXT")
+    conn.commit()
 
 
 def _dump_refs(refs: list[FolioRef]) -> str:
@@ -185,7 +250,9 @@ def _load_refs(raw: str) -> list[FolioRef]:
 # ── sources ──────────────────────────────────────────────────────────
 
 
+@foundation.atomic
 def upsert_source(conn: sqlite3.Connection, source: Source) -> None:
+    conn._provenance[source.id] = source.input_provenance
     conn.execute(
         """
         INSERT INTO sources (id, source_url, zeeker_url, title, raw_text, date,
@@ -252,16 +319,44 @@ def get_source(conn: sqlite3.Connection, source_id: str) -> Source | None:
 # ── cookies ──────────────────────────────────────────────────────────
 
 
-def save_cookie(conn: sqlite3.Connection, cookie: Cookie) -> None:
-    """Write the cookie row plus its cookie_sources links."""
+@foundation.atomic
+def save_cookie(
+    conn: sqlite3.Connection,
+    cookie: Cookie,
+    *,
+    commit: bool = True,
+    approval_method: str = APPROVAL_METHOD_UNKNOWN,
+    approved_by: str | None = None,
+    approved_at: datetime | None = None,
+) -> None:
+    """Write the cookie row plus its cookie_sources links.
+
+    approval_method/approved_by/approved_at record how this cookie was
+    admitted (see APPROVAL_METHODS).  They are written on first insert only:
+    the ON CONFLICT upsert never touches them, so re-ingesting a source,
+    replaying a batch, or maintenance re-saves cannot clear or change
+    provenance already recorded for a live cookie.
+    """
+    if approval_method not in APPROVAL_METHODS:
+        raise ValueError(f"unknown approval_method {approval_method!r}")
+    foundation.check_revision(conn, cookie.id, cookie.revision)
     # admitted_at defaults to now if not set (e.g. direct test inserts).
     admitted = cookie.admitted_at or datetime.now(timezone.utc)
+    # Approval clock: an explicit time wins; a declared admission path
+    # without one is approved now; an undeclared write claims no time.
+    approved_iso = (
+        approved_at.isoformat()
+        if approved_at is not None
+        else (datetime.now(timezone.utc).isoformat()
+              if approval_method != APPROVAL_METHOD_UNKNOWN else None)
+    )
     conn.execute(
         """
         INSERT INTO cookies (id, headline, summary, why_it_matters, significance,
                              folio_areas, folio_entities, folio_concepts, unresolved,
-                             is_duplicate, duplicate_of, created_at, admitted_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             is_duplicate, duplicate_of, created_at, admitted_at,
+                             approval_method, approved_by, approved_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (id) DO UPDATE SET
             headline = excluded.headline,
             summary = excluded.summary,
@@ -290,16 +385,20 @@ def save_cookie(conn: sqlite3.Connection, cookie: Cookie) -> None:
             cookie.duplicate_of,
             cookie.created_at.isoformat(),
             admitted.isoformat(),
+            approval_method,
+            approved_by,
+            approved_iso,
         ),
     )
-    conn.execute("DELETE FROM cookie_sources WHERE cookie_id = ?", (cookie.id,))
     conn.executemany(
         "INSERT OR IGNORE INTO cookie_sources (cookie_id, source_id) VALUES (?, ?)",
         [(cookie.id, sid) for sid in cookie.source_ids],
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
+@foundation.atomic
 def link_cookie_source(conn: sqlite3.Connection, cookie_id: str, source_id: str) -> None:
     """Add a corroborating source to an existing cookie (PRD section 2.1)."""
     conn.execute(
@@ -316,6 +415,7 @@ def link_cookie_source(conn: sqlite3.Connection, cookie_id: str, source_id: str)
 # auto-approve.  The live site (sitegen) reads only from `cookies`.
 
 
+@foundation.atomic
 def save_pending_cookie(
     conn: sqlite3.Connection,
     cookie: Cookie,
@@ -393,6 +493,7 @@ def get_pending_cookie(conn: sqlite3.Connection, cookie_id: str) -> sqlite3.Row 
     ).fetchone()
 
 
+@foundation.atomic
 def set_pending_discord_msg_id(
     conn: sqlite3.Connection, cookie_id: str, discord_msg_id: str
 ) -> None:
@@ -403,16 +504,30 @@ def set_pending_discord_msg_id(
     conn.commit()
 
 
-def promote_pending_cookie(conn: sqlite3.Connection, cookie_id: str) -> Cookie | None:
+@foundation.atomic
+def promote_pending_cookie(
+    conn: sqlite3.Connection,
+    cookie_id: str,
+    *,
+    expected_fingerprint=None,
+    approval_method: str,
+    approved_by: str | None = None,
+    approved_at: datetime | None = None,
+) -> Cookie | None:
     """Move a pending cookie to the live cookies table.
 
-    Copies all cookie fields, creates cookie_sources links, and deletes
-    the pending row.  Returns the promoted Cookie, or None if the pending
+    Copies all cookie fields, creates cookie_sources links, records how
+    this admission happened (approval_method is required — every promotion
+    path must declare itself; see APPROVAL_METHODS), and deletes the
+    pending row.  Returns the promoted Cookie, or None if the pending
     row doesn't exist or was already promoted.
     """
+    if approval_method not in APPROVAL_METHODS:
+        raise ValueError(f"unknown approval_method {approval_method!r}")
     row = get_pending_cookie(conn, cookie_id)
     if row is None:
         return None
+    _check_pending(row, expected_fingerprint)
 
     # Check if already in live cookies (idempotent — avoid double insert)
     existing = conn.execute(
@@ -440,12 +555,18 @@ def promote_pending_cookie(conn: sqlite3.Connection, cookie_id: str) -> Cookie |
     # Insert into live cookies + source links.
     # admitted_at = now() — the entry date into the live database.
     now_iso = datetime.now(timezone.utc).isoformat()
+    approved_iso = (
+        approved_at.isoformat()
+        if approved_at is not None
+        else (now_iso if approval_method != APPROVAL_METHOD_UNKNOWN else None)
+    )
     conn.execute(
         """
         INSERT INTO cookies (id, headline, summary, why_it_matters, significance,
                              folio_areas, folio_entities, folio_concepts, unresolved,
-                             is_duplicate, duplicate_of, created_at, admitted_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
+                             is_duplicate, duplicate_of, created_at, admitted_at,
+                             approval_method, approved_by, approved_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?)
         """,
         (
             cookie.id,
@@ -459,6 +580,9 @@ def promote_pending_cookie(conn: sqlite3.Connection, cookie_id: str) -> Cookie |
             json.dumps(cookie.unresolved),
             cookie.created_at.isoformat(),
             now_iso,
+            approval_method,
+            approved_by,
+            approved_iso,
         ),
     )
     conn.executemany(
@@ -475,12 +599,14 @@ def promote_pending_cookie(conn: sqlite3.Connection, cookie_id: str) -> Cookie |
     return cookie
 
 
+@foundation.atomic
 def reject_pending_cookie(
     conn: sqlite3.Connection,
     cookie_id: str,
     reason: str,
     rejected_by: str | None = None,
     max_rejects: int = 2,
+    *, expected_fingerprint=None,
 ) -> str:
     """Reject a pending cookie.  Returns the new review_status.
 
@@ -495,6 +621,7 @@ def reject_pending_cookie(
     row = get_pending_cookie(conn, cookie_id)
     if row is None:
         raise KeyError(f"no pending cookie with id {cookie_id!r}")
+    _check_pending(row, expected_fingerprint)
 
     new_count = row["reject_count"] + 1
     now = datetime.now(timezone.utc).isoformat()
@@ -551,14 +678,20 @@ def reject_pending_cookie(
     return "regenerating"
 
 
+@foundation.atomic
 def update_pending_cookie_text(
     conn: sqlite3.Connection,
     cookie_id: str,
     headline: str | None = None,
     summary: str | None = None,
     why_it_matters: str | None = None,
+    *, expected_fingerprint=None,
 ) -> None:
     """Update editable text fields on a pending cookie (from the Edit button)."""
+    row = get_pending_cookie(conn, cookie_id)
+    if row is None:
+        raise foundation.StaleRevisionError("draft is no longer pending")
+    _check_pending(row, expected_fingerprint)
     updates: list[str] = []
     params: list = []
     if headline is not None:
@@ -581,7 +714,7 @@ def update_pending_cookie_text(
 
 
 def list_auto_approvable(
-    conn: sqlite3.Connection, max_age_hours: int = 72
+    conn: sqlite3.Connection, max_age_hours: int = 72, *, exclude_news: bool = False
 ) -> list[sqlite3.Row]:
     """Pending cookies older than max_age_hours, still in 'pending' status."""
     cutoff = (
@@ -591,23 +724,25 @@ def list_auto_approvable(
         """
         SELECT * FROM pending_cookies
         WHERE review_status = 'pending' AND created_at < ?
+          AND (? = 0 OR item_type != 'news')
         ORDER BY created_at
         """,
-        (cutoff,),
+        (cutoff, int(exclude_news)),
     ).fetchall()
 
 
+@foundation.atomic
 def auto_approve_pending(
-    conn: sqlite3.Connection, max_age_hours: int = 72
+    conn: sqlite3.Connection, max_age_hours: int = 72, *, exclude_news: bool = False
 ) -> list[str]:
     """Promote all pending cookies older than max_age_hours to live cookies.
 
-    Returns the list of promoted cookie IDs.  Sets auto_approved=1 on
-    each before promoting (for audit tracking — the fact that it was
-    auto-approved is lost when the pending row is deleted, so we log
-    this separately if needed).
+    Returns the list of promoted cookie IDs.  Sets auto_approved=1 on each
+    pending row before promoting, and records approval_method='sweep_72h'
+    on the live row — the promotion itself now durably records that the
+    72-hour sweep (not a person and not news auto-approval) admitted it.
     """
-    rows = list_auto_approvable(conn, max_age_hours)
+    rows = list_auto_approvable(conn, max_age_hours, exclude_news=exclude_news)
     promoted: list[str] = []
     for row in rows:
         # Mark as auto-approved for any audit log before promoting.
@@ -616,7 +751,9 @@ def auto_approve_pending(
             (row["id"],),
         )
         conn.commit()
-        cookie = promote_pending_cookie(conn, row["id"])
+        cookie = promote_pending_cookie(
+            conn, row["id"], approval_method=APPROVAL_METHOD_SWEEP
+        )
         if cookie is not None:
             promoted.append(cookie.id)
     return promoted
@@ -707,6 +844,7 @@ def _row_to_cookie(conn: sqlite3.Connection, row: sqlite3.Row) -> Cookie:
         duplicate_of=row["duplicate_of"],
         created_at=datetime.fromisoformat(row["created_at"]),
         admitted_at=datetime.fromisoformat(row["admitted_at"]) if row["admitted_at"] else None,
+        revision=foundation.revision(conn, row["id"]),
     )
 
 
@@ -721,15 +859,16 @@ def all_cookies(conn: sqlite3.Connection) -> list[Cookie]:
     return [_row_to_cookie(conn, row) for row in rows]
 
 
+@foundation.atomic
 def update_cookie_areas(
     conn: sqlite3.Connection, cookie_id: str, folio_areas: list[FolioRef]
 ) -> None:
     """Replace just a cookie's folio_areas, leaving every other field intact."""
-    conn.execute(
-        "UPDATE cookies SET folio_areas = ? WHERE id = ?",
-        (_dump_refs(folio_areas), cookie_id),
-    )
-    conn.commit()
+    cookie = get_cookie(conn, cookie_id)
+    if cookie is None:
+        raise KeyError(cookie_id)
+    cookie.folio_areas = folio_areas
+    save_cookie(conn, cookie)
 
 
 def find_recent_cookies(
@@ -748,6 +887,7 @@ def find_recent_cookies(
 # ── source registry / watermarks ─────────────────────────────────────
 
 
+@foundation.atomic
 def upsert_registry_entry(conn: sqlite3.Connection, entry: SourceRegistryEntry) -> None:
     conn.execute(
         """
@@ -800,6 +940,7 @@ def get_watermark(conn: sqlite3.Connection, zeeker_db: str, table: str) -> str |
     return row["watermark"] if row else None
 
 
+@foundation.atomic
 def set_watermark(
     conn: sqlite3.Connection, zeeker_db: str, table: str, watermark: str
 ) -> None:
@@ -815,6 +956,7 @@ def set_watermark(
 # ── unresolved terms ─────────────────────────────────────────────────
 
 
+@foundation.atomic
 def record_unresolved_terms(
     conn: sqlite3.Connection, terms: list[str], seen: date | None = None
 ) -> None:
@@ -843,6 +985,7 @@ def list_unresolved_terms(conn: sqlite3.Connection) -> list[tuple[str, date, int
 # ── daily stats ──────────────────────────────────────────────────────
 
 
+@foundation.atomic
 def save_daily_stats(conn: sqlite3.Connection, stats: DailyStats) -> None:
     conn.execute(
         """
@@ -1061,6 +1204,7 @@ def _normalise_citation(citation: str) -> str:
     return " ".join(citation.split()).lower()
 
 
+@foundation.atomic
 def save_judgment_meta(
     conn: sqlite3.Connection, source_id: str, meta: JudgmentMeta
 ) -> None:
@@ -1140,3 +1284,39 @@ def list_judgment_citations(conn: sqlite3.Connection) -> dict[str, str]:
         )
         if _normalise_citation(row["citation"])
     }
+
+
+@foundation.atomic
+def record_processing(conn, source_id, pipeline, extractor_version, output_ids):
+    foundation.record_processing(conn, source_id, pipeline, extractor_version, output_ids)
+
+
+@foundation.atomic
+def queue_pending_regeneration(conn, cookie_id, feedback, *, expected_fingerprint=None):
+    row = get_pending_cookie(conn, cookie_id)
+    if row is None or row["review_status"] not in ("pending", "regenerating"):
+        raise foundation.StaleRevisionError("pending draft no longer available")
+    if expected_fingerprint is not None and pending_fingerprint(row) != expected_fingerprint:
+        raise foundation.StaleRevisionError("draft changed; reload before regenerating")
+    conn.execute("UPDATE pending_cookies SET review_status='regenerating', reject_reason=?, discord_msg_id=NULL WHERE id=?", (feedback, cookie_id))
+
+
+def pending_fingerprint(row):
+    import base64
+    import hashlib
+    # Posting a message ID is bookkeeping, not a change to reviewed content.
+    payload = {k: v for k, v in dict(row).items() if k != "discord_msg_id"}
+    return base64.urlsafe_b64encode(hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).digest()).decode().rstrip("=")
+
+
+def _check_pending(row, expected):
+    if expected is not None and pending_fingerprint(row) != expected:
+        raise foundation.StaleRevisionError("draft changed; reopen the review before saving")
+
+
+@foundation.atomic
+def finish_regeneration(conn, cookie_id, *, expected_fingerprint):
+    row = get_pending_cookie(conn, cookie_id)
+    if row is None or row["review_status"] != "regenerating" or pending_fingerprint(row) != expected_fingerprint:
+        raise foundation.StaleRevisionError("draft changed during regeneration")
+    conn.execute("DELETE FROM pending_cookies WHERE id=?", (cookie_id,))

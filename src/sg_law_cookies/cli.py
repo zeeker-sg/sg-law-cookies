@@ -1,7 +1,9 @@
 """Command-line entry point: init-db, discover, run, stats (PRD section 8)."""
 
 import argparse
+import json
 import os
+import sqlite3
 import sys
 from datetime import date
 from pathlib import Path
@@ -153,6 +155,7 @@ def _cmd_run(args: argparse.Namespace, settings: Settings) -> int:
                 limit=args.limit,
                 dry_run=args.dry_run,
                 model=settings.model,
+                auto_approve_news=settings.auto_approve_news,
             )
         except PipelineError as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -168,6 +171,34 @@ def _cmd_run(args: argparse.Namespace, settings: Settings) -> int:
             f"{len(result.cookies)} cookies, watermark={result.watermark}"
         )
     return 0
+
+
+def _cmd_approve_news(args: argparse.Namespace, settings: Settings) -> int:
+    from sg_law_cookies.news_approval import (
+        NewsApprovalError, apply_pending_news, open_news_db, plan_pending_news,
+    )
+
+    try:
+        if args.apply:
+            if not settings.auto_approve_news:
+                raise NewsApprovalError("COOKIES_AUTO_APPROVE_NEWS must be enabled")
+            if not args.backup or not args.expected_plan:
+                raise NewsApprovalError("--apply requires --backup and --expected-plan")
+            result = apply_pending_news(settings.db_path, Path(args.backup),
+                                        json.loads(Path(args.expected_plan).read_text()))
+        else:
+            conn = open_news_db(settings.db_path)
+            try:
+                result = plan_pending_news(conn).report()
+                result["action"] = "dry-run"
+                result["auto_approve_news_enabled"] = settings.auto_approve_news
+            finally:
+                conn.close()
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except (NewsApprovalError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+        print(f"news approval failed: {exc}", file=sys.stderr)
+        return 1
 
 
 def _cmd_stats(args: argparse.Namespace, settings: Settings) -> int:
@@ -222,6 +253,14 @@ def _cmd_build(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def _cmd_migrate_schema(args: argparse.Namespace, settings: Settings) -> int:
+    from sg_law_cookies.migration import migrate_copy
+    import json
+    report = migrate_copy(Path(args.source), Path(args.out))
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def _cmd_restore(args: argparse.Namespace, settings: Settings) -> int:
     from sg_law_cookies.backup import BackupError, restore_db
 
@@ -231,9 +270,38 @@ def _cmd_restore(args: argparse.Namespace, settings: Settings) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(
-        f"restored s3://{result.bucket}/{result.key} "
+        f"{'already matches' if result.unchanged else 'restored'} s3://{result.bucket}/{result.key} "
         f"({result.size_bytes:,} bytes) -> {result.db_path}"
     )
+    return 0
+
+
+def _cmd_export_public(args: argparse.Namespace, settings: Settings) -> int:
+    from sg_law_cookies.public_export import ExportError, export_public_db
+
+    db_path = Path(args.db) if args.db else settings.db_path
+    out_path = Path(args.out)
+    try:
+        result = export_public_db(
+            db_path,
+            out_path,
+            upload=args.upload,
+            bucket=args.bucket,
+        )
+    except ExportError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(
+        f"exported {result.cookies} cookies, {result.judgments} judgments, "
+        f"{result.judgment_issues} judgment issues, "
+        f"{result.unresolved_terms} unresolved terms "
+        f"({result.size_bytes:,} bytes) -> {result.db_path}"
+    )
+    if result.s3_key:
+        print(f"uploaded -> s3://{result.s3_bucket}/{result.s3_key}")
     return 0
 
 
@@ -295,6 +363,12 @@ def build_parser() -> argparse.ArgumentParser:
     init_p = sub.add_parser("init-db", help="create the SQLite database")
     init_p.set_defaults(func=_cmd_init_db)
 
+    migration_p = sub.add_parser("migrate-schema", help="Structural migration to a new private copy; never replaces a live DB")
+    migration_p.add_argument("--source", required=True)
+    migration_p.add_argument("--out", required=True)
+    migration_p.set_defaults(func=_cmd_migrate_schema)
+
+
     discover_p = sub.add_parser(
         "discover", help="diff the Zeeker catalogue against the source registry"
     )
@@ -327,6 +401,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="list pending items without LLM calls or writes",
     )
     run_p.set_defaults(func=_cmd_run)
+
+    approve_p = sub.add_parser("approve-news", help="review/apply a news-only backlog plan; default read-only")
+    mode = approve_p.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--dry-run", action="store_true")
+    approve_p.add_argument("--expected-plan", help="JSON from an earlier dry-run (required for apply)")
+    approve_p.add_argument("--backup", help="new private SQLite backup path (required for apply)")
+    approve_p.set_defaults(func=_cmd_approve_news)
 
     stats_p = sub.add_parser("stats", help="compute and store daily stats")
     stats_p.add_argument("--date", help="YYYY-MM-DD (default: today)")
@@ -382,6 +464,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="download the canonical DB from S3, replacing the local one (env: S3_BUCKET, AWS keys)",
     )
     restore_p.set_defaults(func=_cmd_restore)
+
+    export_p = sub.add_parser(
+        "export-public",
+        help=(
+            "derive the public cookies dataset for data.zeeker.sg "
+            "(env: S3_BUCKET, AWS keys when --upload)"
+        ),
+    )
+    export_p.add_argument(
+        "--db",
+        help="source DB path (default: the configured cookies DB)",
+    )
+    export_p.add_argument(
+        "--out",
+        default="./export/sg-law-cookies.db",
+        help="where to write the export DB (default ./export/sg-law-cookies.db)",
+    )
+    export_p.add_argument(
+        "--upload",
+        action="store_true",
+        help="upload the export to S3 latest/sg-law-cookies.db (publishes to data.zeeker.sg)",
+    )
+    export_p.add_argument(
+        "--bucket",
+        help="override the S3 bucket (default $S3_BUCKET)",
+    )
+    export_p.set_defaults(func=_cmd_export_public)
 
     return parser
 
